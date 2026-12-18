@@ -2,6 +2,7 @@
 
 namespace DreamFactory\Core\BigQuery\Models;
 
+use DreamFactory\Core\BigQuery\Components\BigQueryClient;
 use DreamFactory\Core\Database\Components\SupportsExtraDbConfigs;
 use DreamFactory\Core\Models\BaseServiceConfigModel;
 
@@ -21,6 +22,20 @@ class BigQueryConfig extends BaseServiceConfigModel
     protected $encrypted = ['application_credentials_json'];
 
     protected $protected = ['application_credentials_json'];
+
+    /**
+     * {@inheritdoc}
+     */
+    public function validate($data, $throwException = true)
+    {
+        BigQueryClient::checkConfigAvailable([
+            // the stored value, not the protected view of it
+            'application_credentials_json' => $this->getAttributeFromArray('application_credentials_json'),
+            'options'                      => $this->getAttribute('options'),
+        ]);
+
+        return parent::validate($data, $throwException);
+    }
 
     /**
      * {@inheritdoc}
