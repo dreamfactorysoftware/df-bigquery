@@ -15,6 +15,7 @@ use DreamFactory\Core\Exceptions\InternalServerErrorException;
 use DreamFactory\Core\Exceptions\NotFoundException;
 use DreamFactory\Core\Exceptions\RestException;
 use DreamFactory\Core\Utility\Session;
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Query\Builder;
 use Arr;
@@ -38,16 +39,17 @@ class Table extends BaseDbTableResource
             if (!$tableSchema = $this->parent->getTableSchema($table)) {
                 throw new NotFoundException("Table '$table' does not exist in the database.");
             }
-            if (empty($filter)) {
+
+            $fieldsInfo = $tableSchema->getColumns(true);
+            // The request's own filter must add a condition; the role filter applies
+            // in addition to it.
+            $updateBuilder = $this->parent->getConnection()->table($tableSchema->internalName);
+            if (!$this->convertFilterToNative($updateBuilder, $filter, $params, $ssFilters, $fieldsInfo)) {
                 throw new BadRequestException('Filter for update request can not be empty; BigQuery requires a WHERE clause.');
             }
 
-            $fieldsInfo = $tableSchema->getColumns(true);
             $parsed = $this->parseRecord($record, $fieldsInfo, $ssFilters, true);
-
             if (!empty($parsed)) {
-                $updateBuilder = $this->parent->getConnection()->table($tableSchema->internalName);
-                $this->convertFilterToNative($updateBuilder, $filter, $params, $ssFilters, $fieldsInfo);
                 $updateBuilder->update($parsed);
             }
 
@@ -77,9 +79,6 @@ class Table extends BaseDbTableResource
      */
     public function deleteRecordsByFilter($table, $filter, $params = [], $extras = [])
     {
-        if (empty($filter)) {
-            throw new BadRequestException('Filter for delete request can not be empty; BigQuery requires a WHERE clause.');
-        }
         $ssFilters = Arr::get($extras, 'ss_filters');
 
         try {
@@ -88,13 +87,18 @@ class Table extends BaseDbTableResource
             }
             $fieldsInfo = $tableSchema->getColumns(true);
 
+            // The request's own filter must add a condition; the role filter applies
+            // in addition to it.
+            $deleteBuilder = $this->parent->getConnection()->table($tableSchema->internalName);
+            if (!$this->convertFilterToNative($deleteBuilder, $filter, $params, $ssFilters, $fieldsInfo)) {
+                throw new BadRequestException('Filter for delete request can not be empty; BigQuery requires a WHERE clause.');
+            }
+
             // grab the rows before they're gone
             $selectBuilder = $this->parent->getConnection()->table($tableSchema->internalName);
             $this->convertFilterToNative($selectBuilder, $filter, $params, $ssFilters, $fieldsInfo);
             $results = $this->runQuery($table, $selectBuilder, $extras);
 
-            $deleteBuilder = $this->parent->getConnection()->table($tableSchema->internalName);
-            $this->convertFilterToNative($deleteBuilder, $filter, $params, $ssFilters, $fieldsInfo);
             $deleteBuilder->delete();
 
             return $results;
@@ -139,13 +143,7 @@ class Table extends BaseDbTableResource
         $matched = function () use ($idName, $ids, $ssFilters) {
             $b = $this->parent->getConnection()->table($this->transactionTableSchema->internalName);
             $b->whereIn($idName->name, $ids);
-            $serverFilter = $this->buildQueryStringFromData($ssFilters);
-            if (!empty($serverFilter)) {
-                Session::replaceLookups($serverFilter);
-                $params = [];
-                $filterString = $this->parseFilterString($serverFilter, $params, $this->tableFieldsInfo);
-                $b->whereRaw($filterString, $params);
-            }
+            $this->applyServerFilterGroup($b, $ssFilters, $this->tableFieldsInfo);
 
             return $b;
         };
@@ -346,21 +344,7 @@ class Table extends BaseDbTableResource
             if (false !== strpos($order, ';')) {
                 throw new BadRequestException('Invalid order by clause in request.');
             }
-            $commas = explode(',', $order);
-            switch (count($commas)) {
-                case 0:
-                    break;
-                case 1:
-                    $spaces = explode(' ', $commas[0]);
-                    $orderField = $spaces[0];
-                    $direction = (isset($spaces[1]) ? $spaces[1] : 'asc');
-                    $builder->orderBy($orderField, $direction);
-                    break;
-                default:
-                    // todo need to validate format here first
-                    $builder->orderByRaw($order);
-                    break;
-            }
+            $this->applyOrderBy($builder, $schema, $order, $select);
         }
         $group = trim(Arr::get($extras, ApiOptions::GROUP));
         if (!empty($group)) {
@@ -400,6 +384,69 @@ class Table extends BaseDbTableResource
         }
 
         return $data;
+    }
+
+    /**
+     * Apply an order request such as "name desc, id" to the builder. Each
+     * comma-separated term names a field of the table, or the alias of an
+     * expression the request selects (such as COUNT_ALL for COUNT(*) or SUM_amount
+     * for SUM(amount) with group), and may be followed by ASC or DESC and then by
+     * NULLS FIRST or NULLS LAST. The direction defaults to ASC. A name may be
+     * written in backticks, as in `name`.
+     *
+     * @param Builder     $builder
+     * @param TableSchema $schema
+     * @param string      $order
+     * @param array       $select The select list from parseSelect()
+     *
+     * @throws BadRequestException
+     */
+    protected function applyOrderBy(Builder $builder, $schema, $order, array $select)
+    {
+        $grammar = $builder->getGrammar();
+        $aliases = [];
+        foreach ($select as $item) {
+            // e.g. "SUM(`amount`) AS SUM_amount"
+            if (($item instanceof Expression) &&
+                preg_match('/\sAS\s+(\w+)$/i', (string)$item->getValue($grammar), $matches)
+            ) {
+                $aliases[strtolower($matches[1])] = $matches[1];
+            }
+        }
+
+        foreach (explode(',', $order) as $component) {
+            $parts = preg_split('/\s+/', trim($component));
+            $field = $parts[0];
+            if (preg_match('/^`([^`]+)`$/', $field, $matches)) {
+                $field = $matches[1];
+            }
+
+            if ($column = $schema->getColumn($field, true)) {
+                $name = $column->name;
+            } elseif (isset($aliases[strtolower($field)])) {
+                $name = $aliases[strtolower($field)];
+            } else {
+                throw new BadRequestException("Invalid field '$field' in order by clause.");
+            }
+
+            $direction = 'asc';
+            if (isset($parts[1]) && in_array(strtolower($parts[1]), ['asc', 'desc'])) {
+                $direction = strtolower($parts[1]);
+            }
+
+            // NULLS FIRST or NULLS LAST follows the direction, or the name when the
+            // direction is left out.
+            $nulls = (isset($parts[1]) && (0 === strcasecmp($parts[1], 'nulls'))) ? 1 : 2;
+            if (isset($parts[$nulls], $parts[$nulls + 1]) && (0 === strcasecmp($parts[$nulls], 'nulls')) &&
+                in_array(strtolower($parts[$nulls + 1]), ['first', 'last'])
+            ) {
+                $builder->orderByRaw(
+                    $grammar->wrap($name) . ' ' . $direction . ' NULLS ' . strtoupper($parts[$nulls + 1])
+                );
+            } else {
+                $builder->orderBy($name, $direction);
+            }
+        }
     }
 
     /**
@@ -612,9 +659,11 @@ class Table extends BaseDbTableResource
     protected function parseFilterValue($value, ColumnSchema $info, array &$out_params, array $in_params = [])
     {
         // if a named replacement parameter, un-name it because Laravel can't handle named parameters
+        $fromParams = false;
         if (is_array($in_params) && (0 === strpos($value, ':'))) {
             if (array_key_exists($value, $in_params)) {
                 $value = $in_params[$value];
+                $fromParams = true;
             }
         }
 
@@ -624,9 +673,13 @@ class Table extends BaseDbTableResource
                 (0 === strcmp('"' . trim($value, '"') . '"', $value))
             ) {
                 $value = substr($value, 1, -1);
-            } elseif ((0 === strpos($value, '(')) && ((strlen($value) - 1) === strrpos($value, ')'))) {
-                // function call
-                return $value;
+            } elseif (static::isSafeFilterExpression($value, !$fromParams)) {
+                // One of the recognized no-argument BigQuery functions (see
+                // isSafeFilterExpression()) is used as is. A value supplied through
+                // params is used as is only in the parenthesized form. Any other
+                // value, including other parenthesized text, is bound as a parameter
+                // below.
+                return trim($value);
             }
         }
 
@@ -637,6 +690,29 @@ class Table extends BaseDbTableResource
         $value = '?';
 
         return $value;
+    }
+
+    /**
+     * True when a filter value is one of the recognized no-argument BigQuery
+     * functions that can be used directly: CURRENT_DATE(), CURRENT_DATETIME(),
+     * CURRENT_TIME(), CURRENT_TIMESTAMP() or GENERATE_UUID(). They are recognized
+     * in one pair of parentheses, as in (CURRENT_DATE()), and, when $allowBare is
+     * true, also bare, as in CURRENT_DATE(). Inside one pair of parentheses the
+     * CURRENT_* functions may also omit their own, as in (CURRENT_DATE), which
+     * BigQuery accepts. Everything else is bound as a parameter.
+     *
+     * @param string $value
+     * @param bool   $allowBare
+     *
+     * @return bool
+     */
+    protected static function isSafeFilterExpression(string $value, bool $allowBare = true): bool
+    {
+        $function = '(?:CURRENT_DATE|CURRENT_DATETIME|CURRENT_TIME|CURRENT_TIMESTAMP|GENERATE_UUID)\(\)';
+        $keyword = '(?:CURRENT_DATE|CURRENT_DATETIME|CURRENT_TIME|CURRENT_TIMESTAMP)';
+        $forms = '\((?:' . $function . '|' . $keyword . ')\)' . ($allowBare ? '|' . $function : '');
+
+        return (bool)preg_match('/^(?:' . $forms . ')$/i', trim($value));
     }
 
 
@@ -654,6 +730,7 @@ class Table extends BaseDbTableResource
      * @param array                              $ss_filters   Server-side filters to apply
      * @param array                              $avail_fields All available fields for the table
      *
+     * @return bool True when the client filter added a condition to the builder
      * @throws \DreamFactory\Core\Exceptions\BadRequestException
      * @throws \DreamFactory\Core\Exceptions\InternalServerErrorException
      */
@@ -666,28 +743,100 @@ class Table extends BaseDbTableResource
     ) {
         // interpret any parameter values as lookups
         $params = (is_array($params) ? static::interpretRecordValues($params) : []);
-        $serverFilter = $this->buildQueryStringFromData($ss_filters);
 
-        $outParams = [];
-        if (empty($filter)) {
-            $filter = $serverFilter;
-        } elseif (is_string($filter)) {
-            if (!empty($serverFilter)) {
-                $filter = '(' . $filter . ') ' . DbLogicalOperators::AND_STR . ' (' . $serverFilter . ')';
-            }
-        } elseif (is_array($filter)) {
-            // todo parse client filter?
-            $filter = '';
-            if (!empty($serverFilter)) {
-                $filter = '(' . $filter . ') ' . DbLogicalOperators::AND_STR . ' (' . $serverFilter . ')';
-            }
+        // The client filter and the role (server-side) filter are applied as two
+        // separate builder groups. The query builder parenthesizes each group on
+        // its own, so neither filter changes the structure of the other, and every
+        // value is bound as a parameter. Request params fill in the client filter.
+        $clientFilter = is_string($filter) ? $filter : '';
+        $applied = false;
+        if ('' !== trim($clientFilter)) {
+            $applied = $this->applyFilterGroup($builder, $clientFilter, $params, $avail_fields);
         }
 
+        $this->applyServerFilterGroup($builder, $ss_filters, $avail_fields);
+
+        return $applied;
+    }
+
+    /**
+     * Parse one filter string and apply it to the builder as its own nested WHERE
+     * group. The closure makes the query builder wrap the group in parentheses, so
+     * the group's ANDs and ORs stay inside it. Values are bound as parameters by
+     * parseFilterString().
+     *
+     * @param \Illuminate\Database\Query\Builder $builder
+     * @param string                             $filter
+     * @param array                              $in_params
+     * @param array                              $avail_fields
+     *
+     * @return bool True when the filter added a group to the builder
+     * @throws \DreamFactory\Core\Exceptions\BadRequestException
+     * @throws \Exception
+     */
+    protected function applyFilterGroup(Builder $builder, $filter, array $in_params, $avail_fields)
+    {
         Session::replaceLookups($filter);
-        $filterString = $this->parseFilterString($filter, $outParams, $avail_fields, $params);
+        $outParams = [];
+        $filterString = $this->parseFilterString($filter, $outParams, $avail_fields, $in_params);
         if (!empty($filterString)) {
-            $builder->whereRaw($filterString, $outParams);
+            // The parser splits on logical operators without regard to quotes, so
+            // the check runs on what the parser emits: each group must open and
+            // close its own parentheses.
+            if (!static::parenthesesAreBalanced($filterString)) {
+                throw new BadRequestException('Unbalanced parentheses in filter request.');
+            }
+            $builder->where(function ($query) use ($filterString, $outParams) {
+                $query->whereRaw($filterString, $outParams);
+            });
+
+            return true;
         }
+
+        return false;
+    }
+
+    /**
+     * Apply the role (server-side) filter as its own nested WHERE group (see
+     * applyFilterGroup()). Used for requests by filter and by id alike.
+     *
+     * @param \Illuminate\Database\Query\Builder $builder
+     * @param array|null                         $ss_filters
+     * @param array                              $avail_fields
+     *
+     * @throws \DreamFactory\Core\Exceptions\BadRequestException
+     * @throws \Exception
+     */
+    protected function applyServerFilterGroup(Builder $builder, $ss_filters, $avail_fields)
+    {
+        $serverFilter = $this->buildQueryStringFromData($ss_filters);
+        if (!empty($serverFilter)) {
+            $this->applyFilterGroup($builder, $serverFilter, [], $avail_fields);
+        }
+    }
+
+    /**
+     * True when every parenthesis in an emitted SQL fragment is matched and no
+     * prefix closes a group it never opened. Values are bound as parameters, so
+     * the fragment carries no string literals and quotes need no special handling.
+     *
+     * @param string $sql
+     *
+     * @return bool
+     */
+    protected static function parenthesesAreBalanced($sql)
+    {
+        $depth = 0;
+        $len = strlen($sql);
+        for ($i = 0; $i < $len; $i++) {
+            if ($sql[$i] === '(') {
+                $depth++;
+            } elseif ($sql[$i] === ')' && --$depth < 0) {
+                return false;
+            }
+        }
+
+        return $depth === 0;
     }
 
     /**
@@ -778,14 +927,21 @@ class Table extends BaseDbTableResource
             // remove unnecessary wrapping ()
             $filter = substr($filter, 1, -1);
             $wrap = true;
+            // (a=1 AND b=2): the wrapper hid a bare logical operator from
+            // wrapBareConditions() above (it only splits at depth 0), so parse the
+            // inner conditions separately.
+            $inner = DbLogicalOperators::wrapBareConditions($filter);
+            if ($inner !== $filter) {
+                return '(' . $this->parseFilterString($inner, $out_params, $fields_info, $in_params) . ')';
+            }
         }
 
-        // Some scenarios leave extra parens dangling
-        $pure = trim($filter, '()');
-        $pieces = explode($pure, $filter);
-        $leftParen = (!empty($pieces[0]) ? $pieces[0] : null);
-        $rightParen = (!empty($pieces[1]) ? $pieces[1] : null);
-        $filter = $pure;
+        // Splitting on logical operators can leave grouping parentheses at either
+        // end of a condition. Set aside only the leading run of "(" and the
+        // trailing run of ")". A function call in the value, such as
+        // CURRENT_DATE() in "born < CURRENT_DATE()", keeps its own "(" here; its
+        // ")" is handed back to the value below.
+        [$leftParen, $filter, $rightParen] = static::splitOuterParentheses($filter);
 
         // the rest should be comparison operators
         // Note: order matters here!
@@ -817,12 +973,17 @@ class Table extends BaseDbTableResource
                 $value = trim(substr($filter, $pos + strlen($paddedOp)));
                 if ((0 !== strpos($value, "'")) &&
                     (0 !== $lpc = substr_count($value, '(')) &&
-                    ($lpc !== $rpc = substr_count($value, ')'))
+                    ($lpc > $rpc = substr_count($value, ')'))
                 ) {
                     // add back to value from right
-                    $parenPad = str_repeat(')', $lpc - $rpc);
-                    $value .= $parenPad;
-                    $rightParen = preg_replace('/\)/', '', $rightParen, $lpc - $rpc);
+                    $need = $lpc - $rpc;
+                    if (('(' === substr($value, -1)) && (strlen((string)$rightParen) < $need)) {
+                        // The value ends with a "(" that nothing in the condition closes,
+                        // e.g. "born < CURRENT_DATE(" or "name = abc(".
+                        throw new BadRequestException('Unbalanced parentheses in filter request.');
+                    }
+                    $value .= str_repeat(')', $need);
+                    $rightParen = substr((string)$rightParen, $need);
                 }
                 if (DbComparisonOperators::requiresValueList($sqlOp)) {
                     if ((0 === strpos($value, '(')) && ((strlen($value) - 1) === strrpos($value, ')'))) {
@@ -849,7 +1010,8 @@ class Table extends BaseDbTableResource
                 }
 
                 if ($function = $info->getDbFunction(DbFunctionUses::FILTER)) {
-                    $out = $this->parent->getConnection()->raw($function);
+                    // A plain string: $out is concatenated into the condition below.
+                    $out = $function;
                 } else {
                     $out = $info->quotedName;
                 }
@@ -868,6 +1030,32 @@ class Table extends BaseDbTableResource
 
         // This could be SQL injection attempt or unsupported filter arrangement
         throw new BadRequestException('Invalid or unparsable filter request.');
+    }
+
+    /**
+     * Split a single condition into the grouping parentheses around it and the
+     * condition itself: [leading "(" run or null, condition, trailing ")" run or
+     * null]. Only "(" are taken from the start and only ")" from the end, so
+     * "born < CURRENT_DATE())" gives [null, "born < CURRENT_DATE(", "))"];
+     * parseFilterString() then returns the ")" the value needs.
+     *
+     * @param string $condition
+     *
+     * @return array
+     */
+    protected static function splitOuterParentheses($condition)
+    {
+        $condition = (string)$condition;
+        $leading = strspn($condition, '(');
+        $body = substr($condition, $leading);
+        $inner = rtrim($body, ')');
+        $trailing = strlen($body) - strlen($inner);
+
+        return [
+            $leading ? substr($condition, 0, $leading) : null,
+            $inner,
+            $trailing ? substr($body, -$trailing) : null,
+        ];
     }
 
 
